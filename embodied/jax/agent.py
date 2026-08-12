@@ -160,6 +160,11 @@ class Agent(embodied.Agent):
     self.n_batches = elements.Counter()
     self.n_actions = elements.Counter()
 
+    # >>> [LATENT NOVELTY] exact count table over discrete RSSM codes, kept
+    # as plain numpy/Python state outside of jit (see policy() below).
+    self._novelty_counts = {}
+    self._novelty_lock = threading.Lock()
+
     self.pending_outs = None
     self.pending_mets = None
     self.pending_sync = None
@@ -248,6 +253,26 @@ class Agent(embodied.Agent):
 
     acts, outs = self._take_outs(internal.fetch_async((acts, outs)))
     carry = self._split(internal.to_local(carry))
+
+    # >>> [LATENT NOVELTY] count-based intrinsic reward. Computed here
+    # (outside jit, after device->host transfer) so a plain Python dict can
+    # serve as an exact count table over the discrete RSSM stochastic codes,
+    # rather than fighting jit tracing with a mutable count array.
+    zcode = outs.pop('zcode')
+    cfg = self.config.intrinsic
+    if mode == 'train' and cfg.enabled:
+      with self._novelty_lock:
+        intrinsic = np.empty(len(zcode), np.float32)
+        for i, code in enumerate(zcode):
+          key = code.tobytes()
+          n = self._novelty_counts.get(key, 0)
+          intrinsic[i] = cfg.beta / np.sqrt(n + 1)
+          self._novelty_counts[key] = n + 1
+        if counter % cfg.reset_interval == 0:
+          self._novelty_counts.clear()
+    else:
+      intrinsic = np.zeros(len(zcode), np.float32)
+    outs['reward_intrinsic'] = intrinsic
 
     finite = outs.pop('finite', {})
     for key, fin in finite.items():

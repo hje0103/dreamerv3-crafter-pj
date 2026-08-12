@@ -91,6 +91,8 @@ class Agent(embodied.jax.Agent):
     spaces = {}
     spaces['consec'] = elements.Space(np.int32)
     spaces['stepid'] = elements.Space(np.uint8, 20)
+    # >>> [LATENT NOVELTY] intrinsic reward computed by the outer jax agent
+    spaces['reward_intrinsic'] = elements.Space(np.float32, ())
     if self.config.replay_context:
       spaces.update(elements.tree.flatdict(dict(
           enc=self.enc.entry_space,
@@ -125,6 +127,8 @@ class Agent(embodied.jax.Agent):
     policy = self.pol(self.feat2tensor(feat), bdims=1)
     act = sample(policy)
     out = {}
+    # >>> [LATENT NOVELTY] discrete posterior code, hashed for counts outside jit
+    out['zcode'] = jnp.argmax(feat['stoch'], -1).astype(jnp.int32)
     out['finite'] = elements.tree.flatdict(jax.tree.map(
         lambda x: jnp.isfinite(x).all(range(1, x.ndim)),
         dict(obs=obs, carry=carry, tokens=tokens, feat=feat, act=act)))
@@ -136,6 +140,12 @@ class Agent(embodied.jax.Agent):
 
   def train(self, carry, data):
     carry, obs, prevact, stepid = self._apply_replay_context(carry, data)
+    # >>> [LATENT NOVELTY] fold count-based intrinsic bonus into the reward
+    # head's training target so imagination rollouts value novel states too;
+    # the logged episode/score in the driver stays on the pure extrinsic obs.
+    if self.config.intrinsic.enabled:
+      K = self.config.replay_context
+      obs = {**obs, 'reward': obs['reward'] + data['reward_intrinsic'][:, K:]}
     metrics, (carry, entries, outs, mets) = self.opt(
         self.loss, carry, obs, prevact, training=True, has_aux=True)
     metrics.update(mets)
